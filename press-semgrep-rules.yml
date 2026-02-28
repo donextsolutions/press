@@ -151,3 +151,19 @@ rules:
     message: 'This error message is a single sentence and lacks user instructions. High-quality errors should explain what happened and how to fix it.'
     languages: [javascript, typescript, python]
     severity: WARNING
+    
+  - id: frappe-exceptions-in-press-job-type
+    languages:
+      - generic
+    patterns:
+      - pattern-regex: 'frappe\.exceptions\.'
+    paths:
+      include:
+        - 'press/fixtures/press_job_type.json'
+    message: |
+      Usage of frappe.exceptions found in press_job_type.json fixture. Frappe exception classes are available directly from the frappe module. Instead of frappe.exceptions.QueryTimeoutError use frappe.QueryTimeoutError. Similarly, use frappe.QueryDeadlockError, frappe.TimestampMismatchError, etc.
+    severity: ERROR
+    metadata:
+      category: correctness
+      technology:
+        - frappe

@@ -570,6 +570,7 @@
         "signup",
         "sina",
         "SLXVDP",
+        "slugified",
         "smembers",
         "SNUBA",
         "snuba",
@@ -734,6 +735,13 @@
         "hrmsv",
         "unyank",
         "unyanking",
-        "unyanked"
+        "unyanked",
+        "shirou",
+        "gopsutil",
+        "SSIZE",
+        "innobase",
+        "FSEG",
+        "XDES",
+        "FLST"
     ]
 }
