@@ -220,3 +220,14 @@ class ServerFirewall(Document):
 
 def has_permission(doc, user=None, permission_type=None) -> bool:
 	return has_press_permission(doc.server, permission_type, user)
+
+
+def from_server(doc: Server, method=None) -> ServerFirewall | None:
+	if doc.is_self_hosted:
+		return None
+	if frappe.db.exists("Server Firewall", {"server_id": doc.name}):
+		return frappe.get_doc("Server Firewall", doc.name)
+	firewall: ServerFirewall = frappe.new_doc("Server Firewall")
+	firewall.server_id = doc.name
+	firewall.enabled = False
+	return firewall.save()
