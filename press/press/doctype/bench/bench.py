@@ -7,13 +7,15 @@ import json
 from collections import OrderedDict
 from functools import cached_property
 from itertools import groupby
-from typing import TYPE_CHECKING, Literal
+from typing import TYPE_CHECKING, Any, Literal
 
 import frappe
 import pytz
 from frappe.exceptions import DoesNotExistError
 from frappe.model.document import Document
 from frappe.model.naming import append_number_if_name_exists, make_autoname
+from frappe.permissions import is_system_user
+from frappe.query_builder.functions import Sum
 from frappe.utils import get_system_timezone
 
 from press.agent import Agent
@@ -39,14 +41,19 @@ from press.utils.webhook import create_webhook_event
 
 if TYPE_CHECKING:
 	from collections.abc import Generator, Iterable
+	from datetime import datetime
 
 	from frappe.types import DF
 
+	from press.press.doctype.new_bench_queue.new_bench_queue import NewBenchQueue
 	from press.press.doctype.release_group.release_group import ReleaseGroup
 
 
 TRANSITORY_STATES = ["Pending", "Installing"]
 FINAL_STATES = ["Active", "Broken", "Archived"]
+
+RETRYABLE_ERROR_PATTERNS = ["TLS handshake timeout", "Retrying in 10 seconds"]
+BENCH_QUEUE_EXECUTION_LOCK_KEY = "process_bench_queue_lock"
 
 EMPTY_BENCH_COURTESY_DAYS = 3
 
@@ -54,6 +61,9 @@ MAX_GUNICORN_WORKERS = 36
 MIN_GUNICORN_WORKERS = 2
 MAX_BACKGROUND_WORKERS = 8
 MIN_BACKGROUND_WORKERS = 1
+
+BENCH_NAME_LEN_SOFT_LIMIT = 28  # soft limit to allow for -1, -2, etc in case of name clashes
+BENCH_NAME_LEN_HARD_LIMIT = 32  # maximum length allowed by bench, cannot be changed
 
 if TYPE_CHECKING:
 	from collections.abc import Generator, Iterable
@@ -139,6 +149,8 @@ class Bench(Document):
 
 	@staticmethod
 	def get_list_query(query):
+		from press.press.doctype.cluster.cluster import archived_clusters
+
 		Bench = frappe.qb.DocType("Bench")
 		Server = frappe.qb.DocType("Server")
 		Site = frappe.qb.DocType("Site")
@@ -158,6 +170,8 @@ class Bench(Document):
 				Server.public.as_("on_public_server"),
 			)
 			.where(Bench.status != "Archived")
+			# A bench in an archived region cannot be reached, so the dashboard omits it.
+			.where(Bench.cluster.notin(archived_clusters()))
 			.join(Server)
 			.on(Server.name == Bench.server)
 			.run(as_dict=1)
@@ -182,6 +196,9 @@ class Bench(Document):
 			"User SSH Key", {"user": frappe.session.user, "is_default": 1}, limit=1
 		)
 		doc.user_ssh_key = bool(user_ssh_key)
+		doc.ssh_access_denied_reason = frappe.get_cached_doc(
+			"Release Group", self.group
+		).ssh_access_denied_reason()
 		doc.proxy_server = frappe.db.get_value("Server", self.server, "proxy_server")
 
 		group = frappe.db.get_value(
@@ -218,10 +235,14 @@ class Bench(Document):
 	def get_bench_name(self, candidate_name, server_name, server_name_abbreviation):
 		bench_name = f"bench-{candidate_name}-{server_name}"
 
-		if len(bench_name) > 32:
+		if len(bench_name) > BENCH_NAME_LEN_SOFT_LIMIT:
 			bench_name = f"bench-{candidate_name}-{server_name_abbreviation}"
 
-		return append_number_if_name_exists("Bench", bench_name, separator="-")
+		ret = append_number_if_name_exists("Bench", bench_name, separator="-")
+		assert len(ret) <= BENCH_NAME_LEN_HARD_LIMIT, (
+			f"Bench name {ret} is too long even after abbreviation. Please reduce BENCH_NAME_LEN_SOFT_LIMIT."
+		)
+		return ret
 
 	def update_config_with_rg_config(self, config: dict):
 		release_group_common_site_config = frappe.db.get_value(
@@ -283,6 +304,11 @@ class Bench(Document):
 			self.port_offset = self.get_unused_port_offset()
 
 		config = {
+			# tells bench its state is owned by Press, so it can warn before
+			# commands that desync the container from the Bench/Site records.
+			# common_site_config is the only bench config bind-mounted into the
+			# container, so the marker has to live here.
+			"frappe_cloud": True,
 			"monitor": True,
 			"redis_cache": self.build_redis_uri(13000),
 			"redis_queue": self.build_redis_uri(11000),
@@ -310,6 +336,8 @@ class Bench(Document):
 				"Managed Database Service", self.managed_database_service, "port"
 			)
 
+		self.add_flow_server_manager(config)
+
 		press_settings_common_site_config: str = frappe.db.get_single_value(
 			"Press Settings", "bench_configuration"
 		)
@@ -319,7 +347,7 @@ class Bench(Document):
 		self.update_config_with_rg_config(config)
 
 		if not (server_private_ip := frappe.db.get_value("Server", self.server, "private_ip")):
-			frappe.throw("Server must have a private IP to create Bench")
+			frappe.throw("Server must have a private IP to create Bench")  # nosemgrep
 
 		bench_config = {
 			"docker_image": self.docker_image,
@@ -346,6 +374,21 @@ class Bench(Document):
 		self.add_limits(bench_config)
 		self.update_bench_config_with_rg_config(bench_config)
 
+	def add_flow_server_manager(self, config: dict):
+		# agent reads this key and runs Flow's agent server under supervisor.
+		# validate rebuilds config on each save, so keep the value a bench has
+		# already. This lets us turn off a crashing Flow server on one bench.
+		existing = json.loads(self.config or "{}")
+		if "flow_server_manager" in existing:
+			config["flow_server_manager"] = existing["flow_server_manager"]
+		elif self.is_new() and self.has_flow():
+			config["flow_server_manager"] = "supervisor"
+
+	def has_flow(self) -> bool:
+		# Flow ships inside frappe, in Version 16 and Nightly
+		version = frappe.db.get_value("Release Group", self.group, "version")
+		return version in ("Version 16", "Nightly")
+
 	def update_bench_config_with_rq_port(self, bench_config):
 		if self.is_new():
 			bench_config["rq_port"] = 11000 + self.port_offset
@@ -368,13 +411,13 @@ class Bench(Document):
 
 		if any([self.memory_high, self.memory_max, self.memory_swap]):
 			if not all([self.memory_high, self.memory_max, self.memory_swap]):
-				frappe.throw("All memory limits need to be set")
+				frappe.throw("All memory limits are required. Please set the memory limits for the bench.")
 
 			if self.memory_swap != -1 and (self.memory_max > self.memory_swap):
-				frappe.throw("Memory Swap needs to be greater than Memory Max")
+				frappe.throw("Memory Swap needs to be greater than Memory Max")  # nosemgrep
 
 			if self.memory_high > self.memory_max:
-				frappe.throw("Memory Max needs to be greater than Memory High")
+				frappe.throw("Memory Max needs to be greater than Memory High")  # nosemgrep
 
 		bench_config.update(self.get_limits())
 
@@ -429,17 +472,16 @@ class Bench(Document):
 		agent.force_update_bench_limits(self.name, self.get_limits())
 
 	def get_unused_port_offset(self):
-		benches = frappe.db.sql(
-			"""SELECT `port_offset` FROM `tabBench`
-			WHERE `tabBench`.server = %s
-			AND `tabBench`.status != 'Archived'
-			FOR UPDATE;
-			""",
-			(self.server,),
-			as_dict=True,
+		Bench = frappe.qb.DocType("Bench")
+		used_offsets = (
+			frappe.qb.from_(Bench)
+			.select(Bench.port_offset)
+			.where(Bench.server == self.server)
+			.where(Bench.status != "Archived")
+			.for_update()
+			.run(pluck=True)
 		)
 		all_offsets = range(0, 1000)
-		used_offsets = map(lambda x: x.port_offset, benches)
 		available_offsets = set(all_offsets) - set(used_offsets)
 		return min(available_offsets)
 
@@ -486,8 +528,8 @@ class Bench(Document):
 		frappe.db.commit()
 
 	@dashboard_whitelist()
-	def archive(self, retry_new_bench: bool = False):
-		self.ready_to_archive()
+	def archive(self, retry_new_bench: bool = False, force: bool = False):
+		self.ready_to_archive(force and is_system_user())
 		self.status = "Pending"
 		self.save()  # lock 1
 
@@ -661,23 +703,19 @@ class Bench(Document):
 
 		= sum of cpu time per day
 		"""
+		SiteTable = frappe.qb.DocType("Site")
+		Subscription = frappe.qb.DocType("Subscription")
+		SitePlan = frappe.qb.DocType("Site Plan")
 		return (
-			frappe.db.sql_list(
-				# minimum plan is taken as 10
-				f"""
-			SELECT SUM(plan.cpu_time_per_day)
-			FROM tabSite site
-
-			JOIN tabSubscription subscription
-			ON site.name = subscription.document_name
-
-			JOIN `tabSite Plan` plan
-			ON subscription.plan = plan.name
-
-			WHERE site.bench = "{self.name}"
-			AND site.status in ("Active", "Pending", "Updating")
-				"""
-			)[0]
+			frappe.qb.from_(SiteTable)
+			.join(Subscription)
+			.on(SiteTable.name == Subscription.document_name)
+			.join(SitePlan)
+			.on(Subscription.plan == SitePlan.name)
+			.select(Sum(SitePlan.cpu_time_per_day))
+			.where(SiteTable.bench == self.name)
+			.where(SiteTable.status.isin(["Active", "Pending", "Updating"]))
+			.run(pluck=True)[0]
 			or 0
 		)
 
@@ -703,7 +741,9 @@ class Bench(Document):
 				},
 			)
 		except DoesNotExistError:
-			frappe.throw("Bench of corresponding Deploy Candidate not found in server")
+			frappe.throw(
+				"Bench of corresponding Deploy Candidate not found in server. Please select a different destination bench."
+			)
 			return
 		sites = frappe.get_all("Site", {"bench": self.name, "status": "Active"}, pluck="name")
 		for idx, site in enumerate(sites):
@@ -719,7 +759,7 @@ class Bench(Document):
 	@frappe.whitelist()
 	def retry_bench(self):
 		if frappe.get_value("Deploy Candidate Build", self.build, "status") != "Success":
-			frappe.throw(f"Deploy Candidate Build {self.build} is not Active")
+			frappe.throw(f"Deploy Candidate Build {self.build} is not Active")  # nosemgrep
 
 		deploy_candidate_build: "DeployCandidateBuild" = frappe.get_doc("Deploy Candidate Build", self.build)
 		deploy_candidate_build._create_deploy([self.server])
@@ -743,7 +783,9 @@ class Bench(Document):
 	def rebuild(self, force: bool = False):
 		is_public = frappe.get_cached_value("Server", self.server, "public")
 		if is_public:
-			frappe.throw("Bench rebuild is not allowed on public servers!")
+			frappe.throw(
+				"Bench rebuild is not allowed on public servers! Please <a href='https://docs.frappe.io/cloud/servers/new'>upgrade to a dedicated server</a> if necessary."
+			)
 
 		has_info, free_memory_gb, required_memory_gb = self.get_memory_info()
 
@@ -754,7 +796,7 @@ class Bench(Document):
 			f"Insufficient memory for rebuild: {free_memory_gb:.2f} GB available, "
 			f"{required_memory_gb:.2f} GB required.",
 			frappe.ValidationError,
-		)
+		)  # nosemgrep
 
 		return None
 
@@ -1072,14 +1114,22 @@ class Bench(Document):
 			ignore_ifnull=True,
 			order_by="job_type",
 		):
-			frappe.throw("Bench is already archived", ArchiveBenchError)
+			frappe.throw("Bench is already archived", ArchiveBenchError)  # nosemgrep
 
 	def check_ongoing_jobs(self):
 		frappe.db.commit()
 		if frappe.db.exists(
-			"Agent Job", {"bench": self.name, "status": ("in", ["Running", "Pending", "Undelivered"])}
+			"Agent Job",
+			{
+				"bench": self.name,
+				"creation": (">", frappe.utils.add_to_date(None, days=-2)),
+				"status": ("in", ["Running", "Pending", "Undelivered"]),
+			},
 		):
-			frappe.throw("Cannot archive bench because of ongoing jobs.", ArchiveBenchError)
+			frappe.throw(
+				"Cannot archive bench because of ongoing jobs. Please retry after the job queue is cleared.",
+				ArchiveBenchError,
+			)
 
 	def check_ongoing_site_updates(self):
 		frappe.db.commit()
@@ -1094,55 +1144,144 @@ class Bench(Document):
 		).run()
 
 		if ongoing_site_updates:
-			frappe.throw("Cannot archive due to ongoing site update.", ArchiveBenchError)
+			frappe.throw(
+				"Cannot archive due to ongoing site update. Please wait for the Site Update to complete.",
+				ArchiveBenchError,
+			)
 
+		sites = frappe.qb.DocType("Site")
 		fatal_site_updates = (
 			frappe.qb.from_(site_updates)
+			.join(sites)
+			.on(
+				(site_updates.site == sites.name)
+				& (
+					(sites.bench == site_updates.source_bench)
+					| (sites.bench == site_updates.destination_bench)
+				)
+			)
 			.select(site_updates.name)
 			.where((site_updates.source_bench == self.name) | (site_updates.destination_bench == self.name))
 			.where(
 				(site_updates.status == "Fatal")
 				& (site_updates.creation > frappe.utils.add_to_date(None, days=-EMPTY_BENCH_COURTESY_DAYS))
+				& (sites.status != "Archived")
+				& (site_updates.cause_of_failure_is_resolved == 0)
 			)
 			.limit(1)
 		).run()
 
 		if fatal_site_updates:
-			frappe.throw("Cannot archive due to recent fatal site update.", ArchiveBenchError)
+			frappe.throw(
+				"There was a recent <b>site update which has failed</b>. Due to the same reason, bench cannot be archived.",
+				ArchiveBenchError,
+			)
 
 	def check_unarchived_sites(self):
 		frappe.db.commit()
 		if frappe.db.exists("Site", {"bench": self.name, "status": ("!=", "Archived")}):
-			frappe.throw("Cannot archive bench due to unarchived sites on bench.", ArchiveBenchError)
+			frappe.throw(
+				"Cannot archive bench due to unarchived sites on bench. Please archive all the sites on the bench and retry.",
+				ArchiveBenchError,
+			)
 
 	def check_scaled_up_server(self):
 		scaled_up = frappe.db.get_value("Server", self.server, "scaled_up")
 		if scaled_up:
-			frappe.throw("Can not archive bench as server is currently scaled up", ArchiveBenchError)
+			frappe.throw(
+				"The server is currently being scaled up. Please wait for the autoscaling to finish before you archive the site.",
+				ArchiveBenchError,
+			)
 
 	def check_bench_resetting(self):
 		if self.resetting_bench:
-			frappe.throw("Cannot archive bench due to ongoing in-place updates.", ArchiveBenchError)
+			frappe.throw(
+				"Cannot archive bench due to ongoing in-place updates. Please try after some time.",
+				ArchiveBenchError,
+			)
 
 	def check_last_archive(self):
 		if self.last_archive_failure and get_datetime(self.last_archive_failure) > frappe.utils.add_to_date(
 			None, hours=-24
 		):
-			frappe.throw("Cannot archive as previous archive failed in the last 24 hours.", ArchiveBenchError)
+			frappe.throw(
+				"A previous archive job executed in the last 24 hours has failed. Please wait for some time before you attempt to archive the bench once again.",
+				ArchiveBenchError,
+			)
 
-	def ready_to_archive(self):
+	def is_upgrade_destination(self) -> bool:
+		"""Whether a cross-group Site Update would land on this bench.
+
+		validate_destination_bench takes the newest active bench of the group on the
+		server, so that is the one a scheduled upgrade cannot lose.
+		"""
+		return self.name == frappe.db.get_value(
+			"Bench",
+			{"group": self.group, "server": self.server, "status": "Active"},
+			"name",
+			order_by="creation desc",
+		)
+
+	def check_scheduled_version_upgrades(self, force: bool = False):
+		"""Refuse the archive while an upgrade to this bench's group is scheduled.
+
+		The query matches the group and the server, not a bench, so it holds every
+		bench of the group there. Force narrows it to the bench the upgrade would
+		land on: dropping that one leaves the upgrade with no destination, and it
+		fails when it starts.
+		"""
+		if not get_scheduled_version_upgrades(self):
+			return
+
+		if force and not self.is_upgrade_destination():
+			return
+
+		frappe.throw("Version upgrade is in progress. Please try again after some time.", ArchiveBenchError)
+
+	def check_pending_site_operations(self):
+		"""Both of these name this bench as the destination."""
+		if get_unfinished_site_migrations(self):
+			frappe.throw(
+				f"There are pending site migrations on bench {self.name}. Please try after the site migrations are done.",
+				ArchiveBenchError,
+			)
+
+		if get_unfinished_site_actions(self):
+			frappe.throw(
+				"There seems to be some pending actions on the site. Please finish them before attempting to archive the bench.",
+				ArchiveBenchError,
+			)
+
+	def check_work_in_progress(self):
+		"""Refuse the archive while the bench is busy. Force skips these."""
 		self.check_scaled_up_server()
 		self.check_bench_resetting()
 		self.check_last_archive()
-		self.check_archive_jobs()
 		self.check_ongoing_jobs()
-		self.check_ongoing_site_updates()
-		self.check_unarchived_sites()
-		if get_scheduled_version_upgrades(self):
-			frappe.throw("Cannot archive bench due to ongoing scheduled version upgrades", ArchiveBenchError)
 
-		if get_unfinished_site_migrations(self):
-			frappe.throw("Cannot archive bench due to pending site migrations", ArchiveBenchError)
+	def check_sites_in_flight(self):
+		"""Refuse the archive while a site is on its way to or from this bench.
+
+		Force never skips these. An unfinished update, migration or action still
+		points the site at its source bench, so check_unarchived_sites sees nothing
+		on the destination while the agent restores the site there.
+		"""
+		self.check_ongoing_site_updates()
+		self.check_pending_site_operations()
+
+	def ready_to_archive(self, force: bool = False):
+		"""Raise unless the bench can be archived.
+
+		``force`` skips the checks that are judgement calls, for a system user who can
+		see more than the checks can. It never skips a running archive job, a site on
+		its way to this bench, a site still on it, or an upgrade that would land here.
+		"""
+		if not force:
+			self.check_work_in_progress()
+		self.check_archive_jobs()
+		self.check_scheduled_version_upgrades(force)
+		self.check_sites_in_flight()
+		self.check_unarchived_sites()
 
 	def update_apps_after_inplace_update(
 		self,
@@ -1168,12 +1307,51 @@ class Bench(Document):
 			bench = cls(cls.DOCTYPE, bench_name)
 			yield bench.name, bench.workload, bench.server
 
+	def get_steps(self):
+		steps = []
+		new_bench_agent_job = frappe.db.exists(
+			"Agent Job",
+			{
+				"bench": self.name,
+				"job_type": "New Bench",
+			},
+		)
+		if not new_bench_agent_job:
+			steps.append(
+				{
+					"name": "create_bench",
+					"title": "Creating bench on server",
+					"status": "Pending",
+					"output": "",
+					"stage": "Deploy Bench",
+				}
+			)
+			return steps
+
+		agent_steps = frappe.db.get_all(
+			"Agent Job Step",
+			filters={"agent_job": new_bench_agent_job},
+			order_by="creation asc",
+			fields=["name", "step_name", "status", "output"],
+		)
+		for step in agent_steps:
+			steps.append(
+				{
+					"name": step.name,
+					"title": step.step_name,
+					"status": step.status,
+					"output": step.output,
+					"stage": "Deploy Bench",
+				}
+			)
+		return steps
+
 
 class StagingSite(Site):
 	def __init__(self, bench: Bench):
 		plan = frappe.db.get_value("Press Settings", None, "staging_plan")
 		if not plan:
-			frappe.throw("Staging plan not set in settings")
+			frappe.throw("Staging plan not set in settings")  # nosemgrep
 			log_error(title="Staging plan not set in settings")
 		super().__init__(
 			{
@@ -1214,10 +1392,7 @@ def archive_staging_sites():
 
 # This is a new bench job
 def cancel_and_retry_bench_job_if_required(job: AgentJob) -> bool:
-	"""Check if Retrying in x seconds is present in the output, which would mean that we are stuck in a loop
-	of registry retries and should break out of it by marking the job as failed
-	returns if the job was cancelled and retried, or if it was left as is
-	"""
+	"""Check if retryable patterns are present in output and archive and retry such benches"""
 	initialize_bench_step = frappe.db.get_value(
 		"Agent Job Step",
 		{"agent_job": job.name, "step_name": "Initialize Bench"},
@@ -1231,10 +1406,23 @@ def cancel_and_retry_bench_job_if_required(job: AgentJob) -> bool:
 	# https://github.com/frappe/press/blob/131077ed5708c63199c3dafc7fd96902f53728a8/press/press/doctype/agent_job/agent_job.py#L569
 	output_from_cache = frappe.cache.hget("agent_job_step_output", initialize_bench_step.get("name"))
 
-	if not output_from_cache or "Retrying in 10 seconds" not in output_from_cache:
+	if not output_from_cache:
 		return False
 
 	if initialize_bench_step.get("status") != "Running":
+		return False
+
+	has_retryable_error = any(pattern in output_from_cache for pattern in RETRYABLE_ERROR_PATTERNS)
+	if not has_retryable_error:
+		return False
+
+	bench: Bench = frappe.get_doc("Bench", job.bench)
+	retry_count = frappe.db.count(
+		"Bench", {"build": bench.build, "server": bench.server, "group": bench.group}
+	)
+
+	if retry_count >= 3:
+		# We can't retry anymore so accept the fate and proceed with archival with job processing
 		return False
 
 	job.cancel_job()
@@ -1242,22 +1430,9 @@ def cancel_and_retry_bench_job_if_required(job: AgentJob) -> bool:
 	frappe.db.set_value("Agent Job", job.name, "status", "Failure")
 	frappe.db.set_value("Bench", job.bench, "status", "Broken")
 
-	# Trigger immediate archival of bench to allow retry
-	bench: Bench = frappe.get_doc("Bench", job.bench)
+	bench = bench.reload()
 	bench.archive(retry_new_bench=True)
 	return True
-
-
-def retry_new_bench_job_if_possible(bench: Bench):
-	"""Check if there are retries left, if yes then trigger a new bench job immediately."""
-	retry_count = frappe.db.count(
-		"Bench", {"build": bench.build, "server": bench.server, "group": bench.group}
-	)
-
-	if retry_count >= 3:
-		return
-
-	bench.retry_bench()
 
 
 def process_new_bench_job_update(job: AgentJob):  # noqa: C901
@@ -1293,10 +1468,14 @@ def process_new_bench_job_update(job: AgentJob):  # noqa: C901
 	if site_group_deploy:
 		frappe.get_doc("Site Group Deploy", site_group_deploy).update_site_group_deploy_on_process_job(job)
 
-	# check if new bench is for site  version upgrade flow
+	# check whether new bench was created for upgrading site to next version
 	version_upgrade = frappe.db.get_value(
 		"Version Upgrade",
-		{"destination_group": bench.group, "deploy_private_bench": 1},
+		{
+			"destination_group": bench.group,
+			"deploy_private_bench": 1,
+			"status": ["in", ["Scheduled", "Pending", "Running"]],
+		},
 	)
 	if version_upgrade:
 		frappe.get_doc("Version Upgrade", version_upgrade).update_version_upgrade_on_process_job(job)
@@ -1361,7 +1540,7 @@ def process_archive_bench_job_update(job: AgentJob):
 	retry_new_bench = request_data.get("retry_new_bench", False)
 
 	if updated_status == "Archived" and retry_new_bench:
-		retry_new_bench_job_if_possible(bench)
+		bench.retry_bench()  # We know now for sure that the bench can be retired
 
 
 def process_add_ssh_user_job_update(job):
@@ -1404,6 +1583,17 @@ def get_unfinished_site_migrations(bench: BenchLike | Bench):
 	)
 
 
+def get_unfinished_site_actions(bench: BenchLike | Bench):
+	frappe.db.commit()
+	return frappe.db.exists(
+		"Site Action",
+		{
+			"status": ("in", ["Scheduled", "Running"]),
+			"destination_bench": bench.name,
+		},
+	)
+
+
 def try_archive(bench: str):
 	try:
 		Bench("Bench", bench).archive()
@@ -1427,26 +1617,29 @@ def try_archive(bench: str):
 
 
 def archive_obsolete_benches(group: str | None = None, server: str | None = None):
-	query_substr = ""
-	if group and server:
-		query_substr = f"AND bench.group = '{group}' AND bench.server = '{server}'"
-	benches = frappe.db.sql(
-		f"""
-		SELECT
-			bench.name, bench.server, bench.group, bench.candidate, bench.creation, bench.last_archive_failure, bench.resetting_bench, g.public, g.central_bench
-		FROM
-			tabBench bench
-		LEFT JOIN
-			`tabRelease Group` g
-		ON
-			bench.group = g.name
-		WHERE
-			bench.status = "Active" {query_substr}
-		ORDER BY
-			bench.server
-	""",
-		as_dict=True,
+	Bench = frappe.qb.DocType("Bench")
+	ReleaseGroup = frappe.qb.DocType("Release Group")
+	query = (
+		frappe.qb.from_(Bench)
+		.left_join(ReleaseGroup)
+		.on(Bench.group == ReleaseGroup.name)
+		.select(
+			Bench.name,
+			Bench.server,
+			Bench.group,
+			Bench.candidate,
+			Bench.creation,
+			Bench.last_archive_failure,
+			Bench.resetting_bench,
+			ReleaseGroup.public,
+			ReleaseGroup.central_bench,
+		)
+		.where(Bench.status == "Active")
+		.orderby(Bench.server)
 	)
+	if group and server:
+		query = query.where((Bench.group == group) & (Bench.server == server))
+	benches = query.run(as_dict=True)
 
 	benches_by_server = groupby(benches, lambda x: x.server)
 	for server_benches in benches_by_server:
@@ -1622,6 +1815,177 @@ def group_supervisor_processes(processes: list[SupervisorProcess]):
 
 		group_grouped[group].append(p)
 	return status_grouped
+
+
+def get_benches_to_process(slots_available: int) -> list[dict]:
+	"""Prioritize the private benches over public ones, and fill the remaining slots with public benches if available."""
+	# Prioritize private benches that are not running yet
+	ReleaseGroup = frappe.qb.DocType("Release Group")
+	NewBenchQueue = frappe.qb.DocType("New Bench Queue")
+
+	query = (
+		frappe.qb.from_(NewBenchQueue)
+		.join(ReleaseGroup)
+		.on(NewBenchQueue.group == ReleaseGroup.name)
+		.select(NewBenchQueue.name)
+		.where(NewBenchQueue.status == "Queued")
+		.orderby(NewBenchQueue.creation)
+	)
+
+	# Initially we fill up the slots with the private benches.
+	private_bench_tasks = query.where(ReleaseGroup.public == 0).limit(slots_available).run(as_dict=True)
+	remaining_slots = slots_available - len(private_bench_tasks)
+	# In case there are still slots available after queuing all private benches, we can queue public benches as well.
+	public_benches_tasks = (
+		query.where(ReleaseGroup.public == 1).limit(remaining_slots).run(as_dict=True)
+		if remaining_slots > 0
+		else []
+	)
+
+	return private_bench_tasks + public_benches_tasks
+
+
+def get_active_bench_job_count() -> int:
+	"""Get the count of active bench jobs that are executing or will be executing soon. Undelivered, Pending and Running.
+	Ignoring zombie undelivered jobs created more than 5 minutes ago
+	"""
+	AgentJobDocType: AgentJob = frappe.qb.DocType("Agent Job")
+	fresh_threshold = frappe.utils.add_to_date(frappe.utils.now(), minutes=-5)
+
+	running_benches_estimate = (
+		frappe.qb.from_(AgentJobDocType)
+		.select(frappe.query_builder.functions.Count("*"))
+		.where(AgentJobDocType.job_type == "New Bench")
+		.where(
+			(
+				AgentJobDocType.status.isin(["Running", "Pending"])
+			)  # In case of running pending we don't care about zombies
+			| (
+				(AgentJobDocType.status == "Undelivered") & (AgentJobDocType.creation > fresh_threshold)
+			)  # We do have undelivered zombies however
+		)
+		.run(pluck=True)
+	)
+
+	return running_benches_estimate[0] if running_benches_estimate else 0
+
+
+def process_bench_queue():
+	"""Process the new bench job queue and trigger agent jobs for them, in order to ensure the
+	scheduler doesn't call this function while the older one is still running using a cache lock here
+	"""
+	# We actually only need to check the initialize bench step however sometimes they are left in running
+	# Even after the new bench job fails.
+
+	# Try to take lock
+	if not frappe.cache.setnx(BENCH_QUEUE_EXECUTION_LOCK_KEY, 1):
+		# Someone has taken lock already
+		return
+
+	frappe.cache.expire(
+		BENCH_QUEUE_EXECUTION_LOCK_KEY, 60 * 5
+	)  # expire lock after 5 mins just in case the process dies in the middle and can't release the lock
+
+	running_jobs = get_active_bench_job_count()
+	concurrency_limit = frappe.db.get_single_value("Press Settings", "new_bench_concurrency_limit") or 50
+	slots_available = concurrency_limit - running_jobs
+
+	if slots_available <= 0:
+		frappe.cache.delete(BENCH_QUEUE_EXECUTION_LOCK_KEY)  # Release lock on no slots as well
+		return
+
+	tasks = get_benches_to_process(slots_available)
+
+	for task_name in tasks:
+		queued_new_bench: NewBenchQueue = frappe.get_doc("New Bench Queue", task_name)
+		metadata = json.loads(queued_new_bench.payload)
+
+		try:
+			new_bench: NewBenchQueue = frappe.get_doc({"doctype": "Bench", **metadata}).insert()
+			queued_new_bench.status = "Started"
+			queued_new_bench.bench = new_bench.name
+			queued_new_bench.save()
+		except Exception:
+			# On failure maybe mark the bench as broken as well for now let it be
+			queued_new_bench.status = "Failure"
+			queued_new_bench.save()
+
+	# Commit after each run to ensure accurate data is given for next runs
+	frappe.db.commit()
+	frappe.cache.delete(BENCH_QUEUE_EXECUTION_LOCK_KEY)  # Release lock
+
+
+def mark_false_archived_benches_as_active(running_benches: list[str]):
+	"""In case any of the running benches on the server were marked as archived on press
+	but they had active sites, mark them back to active to avoid issues with port offset
+	"""
+	Bench: Any = frappe.qb.DocType("Bench")
+	Site: Any = frappe.qb.DocType("Site")
+
+	zombie_benches_with_active_sites = (
+		frappe.qb.from_(Bench)
+		.left_join(Site)
+		.on(Site.bench == Bench.name)
+		.where(
+			(Bench.name.isin(running_benches))
+			& (Bench.status == "Archived")
+			& (Site.status.notin(["Archived", "Broken"]))
+		)
+		.select(Bench.name)
+	).run(pluck="name")
+
+	if zombie_benches_with_active_sites:
+		frappe.db.set_value(
+			"Bench",
+			{"name": ("in", zombie_benches_with_active_sites)},
+			"status",
+			"Active",
+		)
+
+
+def identify_and_kill_zombie_benches(server: str, running_benches: list[str]):
+	"""Check running benches and force remove zombie benches"""
+	try:
+		# skipping this check for now since agent already checks for this
+		# mark_false_archived_benches_as_active(running_benches)
+		zombie_benches = frappe.db.get_all(
+			"Bench", filters={"name": ("in", running_benches), "status": "Archived"}, pluck="name"
+		)
+		if zombie_benches:
+			Agent(server).force_remove_zombie_benches(zombie_benches)
+
+	except Exception as e:
+		frappe.log_error("Failed To Kill Zombie Benches", str(e))
+
+
+def get_apps_in_bench(bench_name: str):
+	"""Get a list of all apps added to the bench (might be quicker than a get_doc)"""
+	Bench = frappe.qb.DocType("Bench")
+	BenchApp = frappe.qb.DocType("Bench App")
+	return (
+		frappe.qb.from_(BenchApp)
+		.join(Bench)
+		.on(BenchApp.parent == Bench.name)
+		.where(Bench.name == bench_name)
+		.select(BenchApp.app)
+		.run(pluck=True)
+	)
+
+
+def get_frappe_release_timestamp(bench: str | None) -> datetime | None:
+	"""When the frappe release running on this bench was published.
+
+	`timestamp` is the commit time, but it is unset on most releases, so fall
+	back to `creation`, the time Press recorded the release. Reading `timestamp`
+	alone leaves 37% of active sites without an age, and the banner silent.
+	"""
+	if not bench:
+		return None
+	release = frappe.db.get_value("Bench App", {"parent": bench, "app": "frappe"}, "release")
+	if not release:
+		return None
+	commit_time, recorded_at = frappe.db.get_value("App Release", release, ("timestamp", "creation"))
+	return commit_time or recorded_at
 
 
 get_permission_query_conditions = get_permission_query_conditions_for_doctype("Bench")

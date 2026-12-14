@@ -6,14 +6,16 @@ from __future__ import annotations
 from typing import TYPE_CHECKING
 
 import frappe
+from frappe import _
 from frappe.model.document import Document
+from frappe.utils import now_datetime
 
 from press.press.doctype.communication_info.communication_info import get_communication_info
 from press.press.doctype.press_notification.press_notification import (
 	create_new_notification,
 )
 from press.press.doctype.site.site import TRANSITORY_STATES
-from press.utils import log_error
+from press.utils import docs, log_error
 
 if TYPE_CHECKING:
 	from press.press.doctype.site.site import Site
@@ -45,13 +47,19 @@ class VersionUpgrade(Document):
 	doctype = "Version Upgrade"
 
 	def validate(self):
-		if self.status == "Failure":
+		if self.status in ["Failure", "Cancelled"]:
 			return
+
+		self.validate_duplicate()
 		self.validate_versions()
-		# Skip server validation if waiting for bench deploy
-		if not self.deploy_private_bench or self.bench_deploy_successful:
-			self.validate_same_server()
+		self.validate_same_server()
 		self.validate_apps()
+
+	def before_insert(self):
+		if frappe.db.get_value("Site", self.site, "fatal_site_update"):
+			frappe.throw(
+				"Site has an fatal update. Please contact support at support.frappe.io to resolve the issue before upgrading."
+			)
 
 	def after_insert(self):
 		if self.deploy_private_bench and self.destination_group:
@@ -59,7 +67,26 @@ class VersionUpgrade(Document):
 			self.save()
 			frappe.get_doc("Release Group", self.destination_group).initial_deploy()
 
+	def validate_duplicate(self):
+		if frappe.db.exists(
+			"Version Upgrade",
+			{
+				"site": self.site,
+				"name": ["!=", self.name],
+				"status": ["in", ["Scheduled", "Pending", "Running"]],
+			},
+		):
+			frappe.throw(
+				_(
+					"Cannot schedule upgrade: site {0} already has a pending or ongoing version upgrade"
+				).format(self.site)
+			)
+
 	def validate_same_server(self):
+		awaiting_deploy = self.deploy_private_bench and not self.bench_deploy_successful
+		if awaiting_deploy:
+			return
+
 		site_server = frappe.get_doc("Site", self.site).server
 		destination_servers = [
 			server.server for server in frappe.get_doc("Release Group", self.destination_group).servers
@@ -75,10 +102,14 @@ class VersionUpgrade(Document):
 		site_apps = [app.app for app in frappe.get_doc("Site", self.site).apps]
 		bench_apps = [app.app for app in frappe.get_doc("Release Group", self.destination_group).apps]
 		if diff := set(site_apps) - set(bench_apps):
-			frappe.throw(
-				f"Destination Group {self.destination_group} doesn't have some of the apps installed on {self.site}: {', '.join(diff)}",
-				frappe.ValidationError,
-			)
+			message = f"Destination Group {self.destination_group} doesn't have some of the apps installed on {self.site}: {', '.join(diff)}"
+			if frappe.db.get_value("Release Group", self.destination_group, "public"):
+				message += (
+					". The shared bench of the next version does not have these apps. "
+					"Move the site to a private bench group that has all of its apps, then upgrade from there. "
+					f"{docs.doc_link(docs.VERSION_UPGRADE)}."
+				)
+			frappe.throw(message, frappe.ValidationError)
 
 	def validate_versions(self):
 		source_version = frappe.get_value("Release Group", self.source_group, "version")
@@ -104,6 +135,11 @@ class VersionUpgrade(Document):
 	@frappe.whitelist()
 	def start(self):
 		site: "Site" = frappe.get_doc("Site", self.site)
+		if site.fatal_site_update:
+			frappe.throw(
+				"Site has an fatal update. Please contact support at support.frappe.io to resolve the issue before upgrading."
+			)
+
 		if site.status in TRANSITORY_STATES:
 			frappe.throw("Site is under maintenance. Cannot Update")
 		try:
@@ -160,17 +196,21 @@ class VersionUpgrade(Document):
 
 		if job.status == "Success":
 			self.bench_deploy_successful = 1
-			if self.scheduled_time:
-				self.status = "Scheduled"
-				self.save()
-			else:
-				self.start()
-		elif job.status in ["Failure", "Delivery Failure"]:
-			self.status = "Cancelled"
-			self.send_version_upgrade_failure_email(agent_job=job.name, bench_deploy_failure=True)
+			if not self.scheduled_time:
+				self.scheduled_time = now_datetime()
+			self.status = "Scheduled"
 			self.save()
+		elif job.status in ["Failure", "Delivery Failure"]:
+			self.cancel_for_failed_bench_deploy(agent_job=job.name)
 
-	def send_version_upgrade_failure_email(self, agent_job: str, bench_deploy_failure: bool = False) -> None:
+	def cancel_for_failed_bench_deploy(self, agent_job: str | None = None):
+		self.status = "Cancelled"
+		self.send_version_upgrade_failure_email(agent_job=agent_job, bench_deploy_failure=True)
+		self.save()
+
+	def send_version_upgrade_failure_email(
+		self, agent_job: str | None, bench_deploy_failure: bool = False
+	) -> None:
 		traceback = ""
 		output = ""
 		if agent_job:
